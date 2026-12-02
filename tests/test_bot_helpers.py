@@ -370,7 +370,8 @@ class BotHelperTests(unittest.TestCase):
         self.assertNotIn("-i http", sneaky)
 
         unrestricted = ffmpeg_before_options(unrestricted=True)
-        self.assertNotIn("-protocol_whitelist", unrestricted)
+        self.assertIn("-protocol_whitelist", unrestricted)
+        self.assertIn("pipe", unrestricted)
 
     def test_music_lookup_requires_a_youtube_video_link(self) -> None:
         with self.assertRaisesRegex(ValueError, re.escape(NON_YOUTUBE_URL_REPLY)):

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -752,11 +753,19 @@ async def _inline_image(
         return url
     if not url.startswith(("http://", "https://")):
         return None
+    # Attachments must come from Discord's CDN; nothing else is fetched.
+    host = (urlsplit(url).hostname or "").casefold()
+    if host not in {"cdn.discordapp.com", "media.discordapp.net", "cdn.discord.com"}:
+        return None
     try:
         response = await client.get(
             url, timeout=INLINE_IMAGE_TIMEOUT, follow_redirects=True
         )
         response.raise_for_status()
+        final_host = (urlsplit(str(getattr(response, "url", url))).hostname or "").casefold()
+        if final_host not in {"cdn.discordapp.com", "media.discordapp.net", "cdn.discord.com"}:
+            log.warning("Image attachment redirected off the Discord CDN")
+            return None
         data = response.content
     except Exception:
         log.warning("Could not fetch an image attachment for inlining")
@@ -2077,11 +2086,39 @@ async def execute_code_interpreter(code: str, timeout: float = 10.0) -> str:
     return "Error: local code execution is disabled; an isolated sandbox is required."
 
 
+_MAX_FETCH_PAGE_BYTES = 1024 * 1024
+_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
+
+def _public_fetch_url(url: str) -> str | None:
+    """Public http(s) page URLs only: never internal hosts, IP literals, or creds."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password or port not in (None, 80, 443):
+        return None
+    host = parsed.hostname.casefold().rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        return url
+
+
 async def execute_fetch_web_page(url: str, timeout: float = 10.0) -> str:
-    """Fetch an HTTP/HTTPS URL and return extracted text content."""
+    """Fetch a public HTTP/HTTPS URL and return extracted text content."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         return "Error: only http and https URLs are supported."
+    current = _public_fetch_url(url)
+    if current is None:
+        return "Error: only public http and https page URLs are supported."
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -2090,11 +2127,36 @@ async def execute_fetch_web_page(url: str, timeout: float = 10.0) -> str:
     }
     try:
         async with httpx.AsyncClient(
-            headers=headers, follow_redirects=True, timeout=timeout
+            headers=headers, follow_redirects=False, timeout=timeout
         ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            html = resp.text
+            redirects = 0
+            while True:
+                async with client.stream("GET", current) as resp:
+                    if resp.status_code in _REDIRECT_STATUSES:
+                        redirects += 1
+                        if redirects > 3:
+                            return "Error: too many redirects."
+                        location = resp.headers.get("location", "")
+                        nxt = (
+                            _public_fetch_url(urllib.parse.urljoin(current, location))
+                            if location
+                            else None
+                        )
+                        if nxt is None:
+                            return "Error: redirect target is not a public http(s) URL."
+                        current = nxt
+                        continue
+                    resp.raise_for_status()
+                    declared = resp.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > _MAX_FETCH_PAGE_BYTES:
+                        return "Error: page is too large to fetch."
+                    chunks = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks) > _MAX_FETCH_PAGE_BYTES:
+                            return "Error: page is too large to fetch."
+                    html = bytes(chunks).decode("utf-8", "replace")
+                break
         text = re.sub(
             r"<(script|style)[^>]*>.*?</\1>", "", html, flags=re.DOTALL | re.IGNORECASE
         )

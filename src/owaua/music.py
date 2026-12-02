@@ -38,7 +38,8 @@ FFMPEG_BEFORE_OPTIONS = (
 FFMPEG_OPTIONS = "-vn -threads 1 -t 900"
 UNRESTRICTED_FFMPEG_BEFORE_OPTIONS = (
     "-nostdin -reconnect 1 -reconnect_streamed 1 "
-    "-reconnect_delay_max 5 -thread_queue_size 1024"
+    "-reconnect_delay_max 5 -thread_queue_size 1024 "
+    "-protocol_whitelist http,https,tcp,tls,crypto,pipe"
 )
 UNRESTRICTED_FFMPEG_OPTIONS = "-vn -threads 1"
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
@@ -420,6 +421,39 @@ def discord_cdn_url(url: object) -> bool:
     return host in DISCORD_CDN_HOSTS
 
 
+def safe_stream_url(url: object) -> bool:
+    """HTTP(S)-only remote stream: no option injection, credentials, or internal hosts."""
+    raw = str(url or "")
+    if not raw or raw != raw.strip() or raw.startswith("-"):
+        return False
+    if any(ch in raw for ch in "\r\n\x00|"):
+        return False
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or port not in (None, 80, 443):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").casefold()
+    if not host:
+        return False
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
+
+
 def _youtube_host(host: str) -> bool:
     return host.casefold().removeprefix("www.") in YOUTUBE_HOSTS
 
@@ -588,12 +622,9 @@ def attached_music_track(
 def unrestricted_mp3_track(query: str) -> dict[str, object] | None:
     """Use a direct MP3 URL without involving an extractor in the trusted guild."""
     raw = query.strip()
-    try:
-        parsed = urlparse(raw)
-    except ValueError:
+    if not safe_stream_url(raw):
         return None
-    if parsed.scheme not in {"http", "https"}:
-        return None
+    parsed = urlparse(raw)
     filename = PurePath(parsed.path).name
     if PurePath(filename).suffix.casefold() != ".mp3":
         return None
@@ -671,7 +702,7 @@ class UnrestrictedAudio(discord.FFmpegOpusAudio):
     def __init__(self, track: dict[str, object]) -> None:
         self._cleanup_lock = threading.RLock()
         url = str(track.get("url", "")).strip()
-        if not url:
+        if not url or not safe_stream_url(url):
             raise ValueError(UNSAFE_STREAM_REPLY)
         super().__init__(
             url,
@@ -833,12 +864,15 @@ async def resolve_music(
         if not unrestricted:
             accepted_music_track(info)
         stream = str(info.get("url", ""))
-        allowed_stream = unrestricted and bool(stream) or (
-            _twitter_media_url(stream)
-            if source == "twitter"
-            else safe_http_url(stream)
-            and (urlparse(stream).hostname or "").casefold().endswith(".googlevideo.com")
-        )
+        if unrestricted:
+            allowed_stream = safe_stream_url(stream)
+        else:
+            allowed_stream = (
+                _twitter_media_url(stream)
+                if source == "twitter"
+                else safe_http_url(stream)
+                and (urlparse(stream).hostname or "").casefold().endswith(".googlevideo.com")
+            )
         if not allowed_stream:
             raise ValueError(UNSAFE_STREAM_REPLY)
         return {"title": str(info.get("title", "unknown track"))[:200], "url": stream,

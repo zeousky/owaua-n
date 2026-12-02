@@ -8,6 +8,8 @@ object per line. Kirmy posts whatever the child asks it to post.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -97,17 +99,29 @@ def _download_node(data_dir: Path) -> str:
     binary = dest / "bin" / "node"
     if binary.is_file():
         return str(binary)
-    url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}.tar.gz"
+    dist = f"https://nodejs.org/dist/v{NODE_VERSION}"
     archive = data_dir / "node-runtime" / f"{name}.tar.gz"
+    sums = data_dir / "node-runtime" / "SHASUMS256.txt"
     archive.parent.mkdir(parents=True, exist_ok=True)
     try:
-        urllib.request.urlretrieve(url, archive)
+        urllib.request.urlretrieve(f"{dist}/{name}.tar.gz", archive)
+        urllib.request.urlretrieve(f"{dist}/SHASUMS256.txt", sums)
+        expected = ""
+        for line in sums.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == f"{name}.tar.gz":
+                expected = parts[0].casefold()
+                break
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if not expected or not hmac.compare_digest(digest, expected):
+            raise SefbotUnavailable("the Node.js download failed its checksum, so sefbot didn't start")
         with tarfile.open(archive, "r:gz") as packed:
             packed.extractall(archive.parent, filter="data")
     except (OSError, tarfile.TarError, urllib.error.URLError) as exc:
         raise SefbotUnavailable("I couldn't download Node.js, so sefbot didn't start") from exc
     finally:
         archive.unlink(missing_ok=True)
+        sums.unlink(missing_ok=True)
     if not binary.is_file():
         raise SefbotUnavailable("the Node.js download didn't include a usable node binary")
     return str(binary)
